@@ -1,0 +1,49 @@
+#version 450
+// Aqueduct elementwise ops. OP selects the function:
+//   0: dst[i] = src[i] * scale              (SCALE)
+//   1: dst[i] = a[i] + b[i]                 (ADD)
+//   2: dst[i] = a[i] * b[i]                 (MUL)
+//   3: dst[i] = gelu(a[i])                  (GELU, tanh approx)
+//   4: dst[i] = silu(a[i])                  (SILU)
+//   5: dst[i] = silu(a[i]) * b[i]           (SILU_MUL)
+//   6: dst[i] = 1/(1+exp(-x)) sigmoid       (SIGMOID)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const int OP = 0;
+
+layout(set = 0, binding = 0) readonly buffer A_t { float A[]; };
+layout(set = 0, binding = 1) readonly buffer B_t { float B[]; };
+layout(set = 0, binding = 2) buffer Out_t { float Out[]; };
+
+layout(push_constant) uniform PC {
+    int n;
+    float scale;
+    float pad0;
+    float pad1;
+} pc;
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= pc.n) return;
+    if (OP == 0) {
+        Out[i] = A[i] * pc.scale;
+    } else if (OP == 1) {
+        Out[i] = A[i] + B[i];
+    } else if (OP == 2) {
+        Out[i] = A[i] * B[i];
+    } else if (OP == 3) {
+        float x = A[i];
+        const float beta = 0.7978845608028654;
+        float t = tanh(beta * (x + 0.044715 * x * x * x));
+        Out[i] = 0.5 * x * (1.0 + t);
+    } else if (OP == 4) {
+        float x = A[i];
+        Out[i] = x / (1.0 + exp(-x));
+    } else if (OP == 5) {
+        float x = A[i];
+        float s = 1.0 / (1.0 + exp(-x));
+        Out[i] = (x * s) * B[i];
+    } else if (OP == 6) {
+        Out[i] = 1.0 / (1.0 + exp(-A[i]));
+    }
+}

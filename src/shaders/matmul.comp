@@ -1,0 +1,50 @@
+#version 450
+// Aqueduct tiled matmul: out = A @ B  (or A @ B^T with TRANSPOSE_B)
+// One workgroup per (TILE_Y, TILE_X) output tile; 8x8 tiles with 8-deep K
+// unroll. f32 throughout; shared-memory staging for A and B tiles.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(constant_id = 0) const int TRANSPOSE_B = 0;
+
+layout(set = 0, binding = 0) readonly buffer A_t { float A[]; };
+layout(set = 0, binding = 1) readonly buffer B_t { float B[]; };
+layout(set = 0, binding = 2) buffer Out_t { float Out[]; };
+
+layout(push_constant) uniform PC {
+    int M;
+    int K;
+    int N;
+} pc;
+
+shared float Asub[8][8];
+shared float Bsub[8][8];
+
+void main() {
+    int row = int(gl_GlobalInvocationID.y);   // M dimension
+    int col = int(gl_GlobalInvocationID.x);   // N dimension
+    int ty = int(gl_LocalInvocationID.y);
+    int tx = int(gl_LocalInvocationID.x);
+
+    float acc = 0.0;
+    if (row < pc.M && col < pc.N) {
+        for (int t = 0; t < (pc.K + 7) / 8; t++) {
+            // stage A tile: A(row, k) with k = t*8 + tx
+            int k_a = t * 8 + tx;
+            Asub[ty][tx] = (k_a < pc.K) ? A[row * pc.K + k_a] : 0.0;
+            // stage B tile: B(k, col) with k = t*8 + ty
+            int k_b = t * 8 + ty;
+            if (TRANSPOSE_B == 0) {
+                Bsub[ty][tx] = (k_b < pc.K) ? B[k_b * pc.N + col] : 0.0;
+            } else {
+                // B stored (N, K): B(col, k)
+                Bsub[ty][tx] = (k_b < pc.K) ? B[col * pc.K + k_b] : 0.0;
+            }
+            barrier();
+            memoryBarrierShared();
+            for (int kk = 0; kk < 8; kk++)
+                acc += Asub[ty][kk] * Bsub[kk][tx];
+            barrier();
+        }
+        Out[row * pc.N + col] = acc;
+    }
+}

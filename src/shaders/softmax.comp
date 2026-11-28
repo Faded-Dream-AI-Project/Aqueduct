@@ -1,0 +1,49 @@
+#version 450
+// Aqueduct softmax over the last dimension (row-wise).
+// Two-pass: block max + exp-sum via shared reduction, then normalize.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer X_t { float X[]; };
+
+layout(push_constant) uniform PC {
+    int n_rows;
+    int row_len;
+    float scale;    // pre-softmax multiplier (e.g. 1/sqrt(hd))
+    int pad0;
+} pc;
+
+shared float red[64];
+
+void main() {
+    int row = int(gl_GlobalInvocationID.y);
+    int lane = int(gl_LocalInvocationID.x);
+    if (row >= pc.n_rows) return;
+
+    int base = row * pc.row_len;
+    // pass 1: max
+    float m = -1e30;
+    for (int c = lane; c < pc.row_len; c += 64)
+        m = max(m, X[base + c] * pc.scale);
+    red[lane] = m;
+    barrier();
+    for (int s = 32; s > 0; s >>= 1) {
+        if (lane < s) red[lane] = max(red[lane], red[lane + s]);
+        barrier();
+    }
+    float mx = red[0];
+    barrier();
+    // pass 2: sum of exp
+    float ssum = 0.0;
+    for (int c = lane; c < pc.row_len; c += 64)
+        ssum += exp(X[base + c] * pc.scale - mx);
+    red[lane] = ssum;
+    barrier();
+    for (int s = 32; s > 0; s >>= 1) {
+        if (lane < s) red[lane] += red[lane + s];
+        barrier();
+    }
+    float inv = 1.0 / (red[0] + 1e-30);
+    barrier();
+    for (int c = lane; c < pc.row_len; c += 64)
+        X[base + c] = exp(X[base + c] * pc.scale - mx) * inv;
+}
