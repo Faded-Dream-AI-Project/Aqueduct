@@ -179,6 +179,64 @@ int main(void) {
     unlink("/tmp/aq_stream_a.aqt");
     unlink("/tmp/aq_stream_b.aqt");
 
+    // ---- 3. ACTCHAIN: moment/grad spill path trains correctly ----
+    printf("test: ACTCHAIN (moment streaming) converges\n");
+    {
+        // fresh model (ga was freed by the cleanup above)
+        aq_rng rng3; aq_rng_seed(&rng3, 4242);
+        aq_gpt *g3 = aq_gpt_new(&cfg, &rng3, aq_device_cpu());
+        CHECK(g3 != NULL, "fresh model for ACTCHAIN");
+        if (g3) {
+            // force ACTCHAIN with an ultra-low budget
+            aq_optimizer *o3 = aq_opt_new(AQ_OPT_ADAMW, 3e-3, &g3->base);
+            aq_stream *s3 = aq_stream_new(g3, 1, "/tmp/aq-spill-actchain");
+            if (s3->mode != AQ_STREAM_ACTCHAIN)
+                printf("  note: mode is %s (not ACTCHAIN)\n",
+                       aq_stream_mode_name(s3->mode));
+            CHECK(s3->mode == AQ_STREAM_ACTCHAIN, "tiny budget picks ACTCHAIN");
+            double first = -1, last = -1;
+            for (int step = 0; step < 60; step++) {
+                double lv = train_step(g3, o3, s3, tokens, targets, B, T);
+                if (step == 0) first = lv;
+                if (step == 59) last = lv;
+            }
+            printf("  loss: %.4f -> %.4f over 60 steps (ACTCHAIN)\n", first, last);
+            CHECK(last < first * 0.7, "ACTCHAIN training loss drops 30%+");
+            char sb3[256];
+            aq_stream_stats(s3, sb3, sizeof sb3);
+            printf("  stats: %s\n", sb3);
+            // spill traffic must be nonzero (moments + grads + weights)
+            CHECK(s3->spill.bytes_written > 0, "spill traffic nonzero");
+            // save/load must work straight out of a streamed state (the
+            // v0.2 UAF fix): layers reload inside aq_gpt_save
+            CHECK(aq_gpt_save(g3, "/tmp/aq_stream_c.aqt", NULL) == 0,
+                  "save from streamed state");
+            aqt_file f3;
+            CHECK(aqt_open(&f3, "/tmp/aq_stream_c.aqt") == 0, "reopen saved");
+            if (f3.map.addr) {
+                aq_gpt *g4 = aq_gpt_load(&f3, aq_device_cpu(), errb, sizeof errb);
+                CHECK(g4 != NULL, "load after streamed save");
+                if (g4) {
+                    aq_param *p1 = aq_module_param(&g3->base, "blk1.q.weight");
+                    aq_param *p2 = aq_module_param(&g4->base, "blk1.q.weight");
+                    int bad = 0;
+                    if (p1 && p2) {
+                        int64_t n = AQ_MIN(aq_t_numel(p1->tensor), aq_t_numel(p2->tensor));
+                        for (int64_t i = 0; i < n; i++)
+                            if (p1->tensor->data[i] != p2->tensor->data[i]) bad++;
+                    } else bad = 1;
+                    CHECK(bad == 0, "weights round-trip from streamed state");
+                    aq_gpt_free(g4);
+                }
+                aqt_close(&f3);
+            }
+            unlink("/tmp/aq_stream_c.aqt");
+            aq_opt_free(o3);
+            aq_stream_free(s3);
+            aq_gpt_free(g3);
+        }
+    }
+
     if (failures) {
         printf("%d FAILURES\n", failures);
         return 1;

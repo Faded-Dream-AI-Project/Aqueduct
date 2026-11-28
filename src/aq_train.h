@@ -51,7 +51,10 @@ void aq_lora_detach(aq_gpt *g);
 // REINFORCE with group-relative advantage (GRPO-style): roll out G
 // completions per prompt, score with a reward function, advantage =
 // (r - mean(r)) / (std + eps), update via advantage-weighted token CE.
-typedef float (*aq_reward_fn)(void *user, const int *tokens, int n);
+// The scorer sees BOTH the prompt and the completion (standard for
+// verifiable/reward-model scorers).
+typedef float (*aq_reward_fn)(void *user, const int *prompt, int prompt_len,
+                              const int *completion, int completion_len);
 
 typedef struct {
     int group;              // G: completions per prompt

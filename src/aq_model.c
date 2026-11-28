@@ -1,6 +1,7 @@
 // aq_model.c — modules, GPT forward/backward, save/load, optimizers.
 #define _GNU_SOURCE
 #include "aq_model.h"
+#include "aq_stream.h"
 #include <inttypes.h>
 #include <unistd.h>
 
@@ -813,6 +814,20 @@ static void save_tree(aqt_writer *w, aq_module *m, const char *prefix) {
 }
 
 int aq_gpt_save(aq_gpt *g, const char *path, const char *meta_extra_json) {
+    // streamed models may have layers deloaded (weights on disk, t->data
+    // freed): reload everything before walking the tree. This was a
+    // heap-use-after-free before v0.2 (found by ASan).
+    if (g->stream_engine) {
+        struct aq_stream *st = (struct aq_stream *)g->stream_engine;
+        int reloaded = 0;
+        for (int i = 0; i < g->cfg.n_layer; i++)
+            if (!st->layers[i].weights_loaded) {
+                extern int aq_stream_layer_load_pub(struct aq_stream *, int);
+                aq_stream_layer_load_pub(st, i);
+                reloaded++;
+            }
+        (void)reloaded;
+    }
     aqt_writer *w = aqt_writer_begin();
     aq_sb sb; aq_sb_init(&sb);
     aq_sb_addf(&sb, "{\"arch\": \"gpt\", \"n_layer\": %d, \"n_head\": %d, "
@@ -888,6 +903,19 @@ aq_gpt *aq_gpt_load(aqt_file *f, aq_device *dev, char *errbuf, size_t errlen) {
 // ---------------------------------------------------------------- optimizer
 static int kind_uses_momenta(const aq_optimizer *o) { return o->kind != AQ_OPT_SGD; }
 
+static void collect_params(aq_module *m, aq_param ***arr, int *cap, int *n) {
+    for (int i = 0; i < m->n_params; i++) {
+        if (!m->params[i].trainable) continue;
+        if (*n == *cap) {
+            *cap *= 2;
+            *arr = (aq_param **)aq_reallocf(*arr, (size_t)*cap, sizeof(aq_param *));
+        }
+        (*arr)[(*n)++] = &m->params[i];
+    }
+    for (int i = 0; i < m->n_children; i++)
+        collect_params(m->children[i], arr, cap, n);
+}
+
 aq_optimizer *aq_opt_new(aq_opt_kind kind, double lr, aq_module *root) {
     aq_optimizer *o = (aq_optimizer *)aq_alloc(1, sizeof *o);
     memset(o, 0, sizeof *o);
@@ -896,29 +924,16 @@ aq_optimizer *aq_opt_new(aq_opt_kind kind, double lr, aq_module *root) {
     o->beta1 = 0.9; o->beta2 = 0.999; o->eps = 1e-8;
     o->weight_decay = (kind == AQ_OPT_ADAMW) ? 0.01 : 0.0;
     o->clip_norm = 1.0;
-    // collect trainable params
+    // Collect trainable params in true module order (depth-first,
+    // children in declaration order). The layer-streaming optimizer relies
+    // on each block's params being a CONTIGUOUS range of this list — the
+    // previous stack-based collection reversed the order and broke that
+    // assumption (NULL derefs in streamed subset steps).
     int cap = 64;
     o->params = (aq_param **)aq_alloc(cap, sizeof(aq_param *));
     o->cap_params = cap;
-    // recursive collect
     int n = 0;
-    aq_module *stack[512];
-    int sp = 0;
-    stack[sp++] = root;
-    while (sp) {
-        aq_module *m = stack[--sp];
-        for (int i = 0; i < m->n_children && sp < 512; i++)
-            stack[sp++] = m->children[i];
-        for (int i = 0; i < m->n_params; i++) {
-            if (!m->params[i].trainable) continue;
-            if (n == cap) {
-                cap *= 2;
-                o->params = (aq_param **)aq_reallocf(o->params, cap, sizeof(aq_param *));
-                o->cap_params = cap;
-            }
-            o->params[n++] = &m->params[i];
-        }
-    }
+    collect_params(root, &o->params, &cap, &n);
     o->n_params = n;
     o->state = (struct opt_state *)aq_alloc((size_t)(n ? n : 1), sizeof *o->state);
     memset(o->state, 0, (size_t)(n ? n : 1) * sizeof *o->state);
@@ -1037,4 +1052,71 @@ int aq_gpt_save_with_tok(aq_gpt *g, const char *path, aq_tokenizer *tok) {
     aqt_close(&f);
     unlink(tmp);
     return rc;
+}
+
+// ------------------------------------------------- streamed optimizer passes
+// The stream engine steps the optimizer one layer at a time: it loads a
+// layer's weights+grads+moments, updates them, spills them back, and frees
+// the RAM. aq_opt_step_subset performs the Adam/AdamW/SGD update over the
+// param range [from, to) of the optimizer's param list.
+
+static double opt_update_range(aq_optimizer *o, int from, int to) {
+    // global grad norm over the range
+    double gnorm_sq = 0;
+    for (int i = from; i < to; i++) {
+        aq_tensor *t = o->params[i]->tensor;
+        if (!t->grad) continue;
+        int64_t n = aq_t_numel(t);
+        const float *g = (const float *)t->grad;
+        for (int64_t j = 0; j < n; j++) gnorm_sq += (double)g[j] * g[j];
+    }
+    double gnorm = sqrt(gnorm_sq);
+    float clip_scale = 1.0f;
+    if (o->clip_norm > 0 && gnorm > o->clip_norm)
+        clip_scale = (float)(o->clip_norm / (gnorm + 1e-6));
+
+    double lr = aq_opt_lr_now(o);
+    double bc1 = 1.0 - pow(o->beta1, (double)o->step);
+    double bc2 = 1.0 - pow(o->beta2, (double)o->step);
+    int use_mom = o->kind != AQ_OPT_SGD;
+
+    for (int i = from; i < to; i++) {
+        aq_tensor *t = o->params[i]->tensor;
+        if (!t->grad) continue;
+        float *w = t->data + t->offset;
+        const float *g = (const float *)t->grad;
+        int64_t n = aq_t_numel(t);
+        float *m = use_mom ? o->state[i].m : NULL;
+        float *v = use_mom ? o->state[i].v : NULL;
+        if (use_mom && (!m || !v)) {
+            int64_t n2 = aq_t_numel(t);
+            if (!m) { m = o->state[i].m = (float *)aq_alloc((size_t)n2, 4); }
+            if (!v) { v = o->state[i].v = (float *)aq_alloc((size_t)n2, 4); }
+        }
+        for (int64_t j = 0; j < n; j++) {
+            double gj = (double)g[j] * clip_scale;
+            if (o->weight_decay > 0) gj += o->weight_decay * w[j];
+            if (o->kind == AQ_OPT_SGD) {
+                w[j] -= (float)(lr * gj);
+            } else {
+                m[j] = (float)(o->beta1 * m[j] + (1 - o->beta1) * gj);
+                v[j] = (float)(o->beta2 * v[j] + (1 - o->beta2) * gj * gj);
+                double mh = m[j] / bc1;
+                double vh = v[j] / bc2;
+                w[j] -= (float)(lr * mh / (sqrt(vh) + o->eps));
+            }
+        }
+    }
+    return gnorm;
+}
+
+void aq_opt_begin_pass(aq_optimizer *o) {
+    o->step++;   // schedule advances once per pass, not per subset
+}
+
+double aq_opt_step_subset(aq_optimizer *o, int from, int to) {
+    if (from < 0) from = 0;
+    if (to > o->n_params) to = o->n_params;
+    if (from >= to) return 0;
+    return opt_update_range(o, from, to);
 }

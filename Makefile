@@ -25,18 +25,25 @@ SRC_DIR   = src
 TST_DIR   = tests
 BLD       = build
 
-SRCS      = $(wildcard $(SRC_DIR)/*.c)
+VK_ANY   := $(wildcard $(SRC_DIR)/aq_vk.c $(SRC_DIR)/aq_vk_stub.c)
+SRCS      = $(filter-out $(VK_ANY),$(wildcard $(SRC_DIR)/*.c))
 OBJS      = $(patsubst $(SRC_DIR)/%.c,$(BLD)/%.o,$(SRCS))
 
 # --- Vulkan detection -------------------------------------------------------
 VK_CANDIDATE = $(firstword $(wildcard $(VK_INC_LOCAL)/vulkan/vulkan.h) \
                $(wildcard /usr/include/vulkan/vulkan.h))
 ifdef VK_CANDIDATE
-VK_FLAGS  = -DAQ_WITH_VULKAN=1 -I$(dir $(dir $(VK_CANDIDATE)))
+VK_FLAGS  = -DAQ_WITH_VULKAN=1 -I$(patsubst %/vulkan/vulkan.h,%,$(VK_CANDIDATE))
+VK_SRCS   = src/aq_vk.c
+VK_OBJS   = $(BLD)/aq_vk.o
 else ifdef VK_INC_SYS
 VK_FLAGS  = -DAQ_WITH_VULKAN=1 $(VK_INC_SYS)
+VK_SRCS   = src/aq_vk.c
+VK_OBJS   = $(BLD)/aq_vk.o
 else
 VK_FLAGS  = -DAQ_WITH_VULKAN=0
+VK_SRCS   = src/aq_vk_stub.c
+VK_OBJS   = $(BLD)/aq_vk_stub.o
 $(warning Vulkan headers not found — building CPU-only (install libvulkan-dev for Vulkan support))
 endif
 
@@ -47,7 +54,7 @@ TESTS     = $(patsubst $(TST_DIR)/%.c,$(BLD)/test_%,$(wildcard $(TST_DIR)/test_*
 
 all: $(BLD) $(BIN)
 
-$(BIN): $(OBJS) $(BLD)/main.o $(BLD)/aq_cli.o
+$(BIN): $(OBJS) $(BLD)/main.o $(VK_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(DEFS) $(DEPS)
 
 $(BLD):
@@ -56,14 +63,11 @@ $(BLD):
 $(BLD)/%.o: $(SRC_DIR)/%.c | $(BLD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(BLD)/main.o: $(SRC_DIR)/main.c | $(BLD)
+$(BLD)/main.o: main.c | $(BLD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(BLD)/aq_cli.o: $(SRC_DIR)/aq_cli.c | $(BLD)
-	$(CC) $(CFLAGS) -c -o $@ $<
-
-$(BLD)/test_%: $(TST_DIR)/%.c $(filter-out $(BLD)/main.o $(BLD)/aq_cli.o,$(OBJS)) | $(BLD)
-	$(CC) $(CFLAGS) -o $@ $< $(filter-out $(BLD)/main.o $(BLD)/aq_cli.o,$(OBJS)) $(DEPS)
+$(BLD)/test_%: $(TST_DIR)/%.c $(OBJS) $(VK_OBJS) | $(BLD)
+	$(CC) $(CFLAGS) -o $@ $< $(OBJS) $(VK_OBJS) $(DEPS)
 
 test: all $(TESTS)
 	@pass=0; fail=0; for t in $(TESTS); do \

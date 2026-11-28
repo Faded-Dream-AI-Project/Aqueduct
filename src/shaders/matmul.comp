@@ -1,7 +1,8 @@
 #version 450
 // Aqueduct tiled matmul: out = A @ B  (or A @ B^T with TRANSPOSE_B)
-// One workgroup per (TILE_Y, TILE_X) output tile; 8x8 tiles with 8-deep K
-// unroll. f32 throughout; shared-memory staging for A and B tiles.
+// One workgroup per (8, 8) output tile. All invocations stay in the loop —
+// barriers must be uniform across the workgroup, so edge tiles never return
+// early; they guard loads and the final store instead.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(constant_id = 0) const int TRANSPOSE_B = 0;
@@ -14,6 +15,7 @@ layout(push_constant) uniform PC {
     int M;
     int K;
     int N;
+    int pad0;
 } pc;
 
 shared float Asub[8][8];
@@ -25,26 +27,25 @@ void main() {
     int ty = int(gl_LocalInvocationID.y);
     int tx = int(gl_LocalInvocationID.x);
 
+    bool inside = (row < pc.M) && (col < pc.N);
     float acc = 0.0;
-    if (row < pc.M && col < pc.N) {
-        for (int t = 0; t < (pc.K + 7) / 8; t++) {
-            // stage A tile: A(row, k) with k = t*8 + tx
-            int k_a = t * 8 + tx;
-            Asub[ty][tx] = (k_a < pc.K) ? A[row * pc.K + k_a] : 0.0;
-            // stage B tile: B(k, col) with k = t*8 + ty
-            int k_b = t * 8 + ty;
-            if (TRANSPOSE_B == 0) {
-                Bsub[ty][tx] = (k_b < pc.K) ? B[k_b * pc.N + col] : 0.0;
-            } else {
-                // B stored (N, K): B(col, k)
-                Bsub[ty][tx] = (k_b < pc.K) ? B[col * pc.K + k_b] : 0.0;
-            }
-            barrier();
-            memoryBarrierShared();
-            for (int kk = 0; kk < 8; kk++)
-                acc += Asub[ty][kk] * Bsub[kk][tx];
-            barrier();
+    for (int t = 0; t < (pc.K + 7) / 8; t++) {
+        // stage A tile: A(row, k), k = t*8 + tx — in-bounds rows only
+        int k_a = t * 8 + tx;
+        Asub[ty][tx] = (inside && k_a < pc.K) ? A[row * pc.K + k_a] : 0.0;
+        // stage B tile: B(k, col), k = t*8 + ty
+        int k_b = t * 8 + ty;
+        if (TRANSPOSE_B == 0) {
+            Bsub[ty][tx] = (inside && k_b < pc.K) ? B[k_b * pc.N + col] : 0.0;
+        } else {
+            // B stored (N, K): B(col, k)
+            Bsub[ty][tx] = (inside && k_b < pc.K) ? B[col * pc.K + k_b] : 0.0;
         }
-        Out[row * pc.N + col] = acc;
+        barrier();
+        for (int kk = 0; kk < 8; kk++)
+            acc += Asub[ty][kk] * Bsub[kk][tx];
+        barrier();
     }
+    if (inside)
+        Out[row * pc.N + col] = acc;
 }

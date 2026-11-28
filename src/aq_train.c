@@ -353,8 +353,15 @@ double aq_rl_train(aq_gpt *g, const int *prompts, const int *prompt_lens,
         for (int k = 0; k < gn; k++) {
             lens[k] = rollout(g, prompt, plen, rc->max_new_tokens,
                               rc->temperature, rng, ids + (size_t)k * maxT);
-            rs[k] = reward(reward_user, ids + (size_t)k * maxT + plen,
-                           lens[k] - plen);
+            rs[k] = reward(reward_user, prompt, plen,
+                           ids + (size_t)k * maxT + plen, lens[k] - plen);
+            if (getenv("AQ_RL_TRACE"))
+                fprintf(stderr, "[rl] prompt=%d,%d,%d,%d rollout%d len=%d: %d %d %d %d\n",
+                        prompt[0], prompt[1], prompt[2], prompt[3], k, lens[k],
+                        lens[k] > plen ? ids[(size_t)k*maxT+plen] : -1,
+                        lens[k] > plen+1 ? ids[(size_t)k*maxT+plen+1] : -1,
+                        lens[k] > plen+2 ? ids[(size_t)k*maxT+plen+2] : -1,
+                        lens[k] > plen+3 ? ids[(size_t)k*maxT+plen+3] : -1);
         }
         double mean = 0;
         for (int k = 0; k < gn; k++) mean += rs[k];
@@ -363,8 +370,14 @@ double aq_rl_train(aq_gpt *g, const int *prompts, const int *prompt_lens,
         for (int k = 0; k < gn; k++) var += (rs[k] - mean) * (rs[k] - mean);
         var /= gn;
         double std = sqrt(var);
-        for (int k = 0; k < gn; k++)
+        int nonzero_adv = 0;
+        for (int k = 0; k < gn; k++) {
             adv[k] = (rs[k] - mean) / (std + 1e-4);
+            if (rs[k] != mean) nonzero_adv++;
+        }
+        if (getenv("AQ_RL_TRACE"))
+            fprintf(stderr, "[rl] step %d: mean=%.3f std=%.3f nonzero_adv=%d/%d\n",
+                    step, mean, std, nonzero_adv, gn);
         ret_mean += mean;
         n_updates++;
         // advantage-weighted CE update: sample level, position weight = adv
@@ -411,16 +424,27 @@ double aq_rl_train(aq_gpt *g, const int *prompts, const int *prompt_lens,
                 }
             }
             // run all nodes except the CE one: walk manually from the last
-            // non-CE node (the CE node would overwrite logits->grad)
+            // non-CE node (the CE node would overwrite logits->grad).
+            // Gradients ACCUMULATE across the group; one optimizer step per
+            // group (below) — per-sample steps overcorrect and collapse the
+            // policy (seen as reward -> 0 with zero group variance).
             aq_backward_skip_ce(logits);
-            aq_opt_step(opt);
             aq_free(tg); aq_free(w);
             aq_t_free(logits);
             aq_tape_destroy(tape);
         }
-        if (c->log_every && step % c->log_every == 0)
-            AQ_INFO("rl step %d/%d mean reward %.3f (std %.3f)",
-                    step, c->steps, mean, std);
+        aq_opt_step(opt);   // one step per group, on accumulated gradients
+        if (c->log_every && step % c->log_every == 0) {
+            // greedy evaluation: argmax rollout of the FIRST prompt measures
+            // the policy itself (no sampling noise)
+            int eids[512];
+            int en = rollout(g, prompts, prompt_lens[0],
+                             rc->max_new_tokens, 0.01f, rng, eids);
+            float er = reward(reward_user, prompts, prompt_lens[0],
+                              eids + prompt_lens[0], en - prompt_lens[0]);
+            AQ_INFO("rl step %d/%d mean reward %.3f (std %.3f) greedy %.3f",
+                    step, c->steps, mean, std, er);
+        }
         if (st) aq_stream_end_step(st);
     }
     double out = n_updates ? ret_mean / n_updates : 0;

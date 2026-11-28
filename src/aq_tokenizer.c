@@ -82,6 +82,14 @@ static void pm_free(pairmap *m) {
 
 aq_tokenizer *aq_tok_train(const char *corpus_path, int vocab_size,
                            int special_tokens, char *errbuf, size_t errlen) {
+    // 256 byte tokens + optional <eot> + at least one merge slot
+    int min_vocab = 256 + (special_tokens ? 1 : 0) + 1;
+    if (vocab_size < min_vocab) {
+        snprintf(errbuf, errlen,
+                 "vocab_size %d too small (need >= %d: 256 byte tokens + "
+                 "specials + at least one merge)", vocab_size, min_vocab);
+        return NULL;
+    }
     size_t corpus_len = 0;
     char *corpus = (char *)aq_read_file(corpus_path, &corpus_len);
     if (!corpus) {

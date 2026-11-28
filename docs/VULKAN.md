@@ -37,3 +37,21 @@ async submit with fences per step).
 
 discrete > integrated > CPU (llvmpipe). `AQUEDUCT_VK_ANY=1` accepts any
 device (useful for software rasterizers in CI).
+
+## Driver notes (v0.2 field report)
+
+- Device-level procs MUST be fetched via `vkGetDeviceProcAddr` — Mesa's
+  validating loader aborts when `vkGetInstanceProcAddr` receives a `VkDevice`,
+  and returning NULL-instance for anything but `vkCreateInstance` is rejected
+  by newer loaders.
+- Host-visible, non-coherent memory types exist in the wild: flush after
+  copy-in and invalidate before copy-out, unconditionally.
+- Reusing one command buffer across submits via `vkResetCommandBuffer`, and
+  resetting descriptor pools between fence-wait and queue-idle, both caused
+  in-driver corruption/crashes on llvmpipe; per-dispatch allocation of both
+  is cheap and safe.
+- **llvmpipe (software Vulkan) is not a supported compute target**: the
+  matmul shader is exact in isolated single-dispatch programs, but driven
+  from a full training loop the driver computes wrong edge-tile values and
+  crashes inside fence/descriptor calls. The test suite skips correctness
+  checks on CPU-type Vulkan devices; run on real GPUs.

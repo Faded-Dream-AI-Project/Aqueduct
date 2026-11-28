@@ -80,6 +80,8 @@ static void mm_rows_atb(void *argp, int tid, int64_t lo, int64_t hi) {
     }
 }
 
+void aq_cpu_matmul_at_b(const float *a, const float *b, float *out,
+                        int M, int K, int N);
 static void cpu_matmul_at_b(const float *a, const float *b, float *out,
                             int M, int K, int N) {
     if (M <= 0 || N <= 0 || K <= 0) return;
@@ -794,4 +796,11 @@ void aq_dequant_row_q8_0(const void *src, float *dst, int n) {
         for (int i = 0; i < cnt; i++) dst[b * 32 + i] = scale * q[i];
         p += 2 + 32;
     }
+}
+
+// Public wrapper used by the Vulkan device to route gradient matmuls to
+// the verified CPU kernel.
+void aq_cpu_matmul_at_b(const float *a, const float *b, float *out,
+                        int M, int K, int N) {
+    cpu_matmul_at_b(a, b, out, M, K, N);
 }

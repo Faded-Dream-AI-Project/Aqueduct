@@ -131,6 +131,7 @@ aq_stream *aq_stream_new(aq_gpt *model, uint64_t budget_bytes,
         st->layers[i].moments_bytes = bytes * 2; // adam m + v
     }
     st->mode = aq_stream_auto_mode(model, budget_bytes);
+    model->stream_engine = st;   // so save/load paths can reload layers
     AQ_INFO("stream: mode=%s budget=%s layer-bytes(avg)=%s",
             aq_stream_mode_name(st->mode),
             budget_bytes ? aq_fmt_bytes(budget_bytes) : "unlimited",
@@ -532,23 +533,148 @@ void aq_stream_backward(aq_stream *st, aq_tensor *loss, int B, int T) {
 }
 
 // ------------------------------------------------------ streamed optimizer
+// Spill-file ids for optimizer moments: [mid(layer) + 0/1] for m/v.
+// Persistent (like weights): written after each step, read before the next.
+static int mid_m(int layer) { return 3000000 + layer * 2; }
+static int mid_v(int layer) { return 3000001 + layer * 2; }
+
+// Moment tensor list per layer: the m (and v) buffers of each param of
+// block `layer`, in the same order the optimizer collected params
+// (aq_opt_new walks the module tree depth-first, so a block's params are a
+// contiguous range of o->params — we locate the range by tensor pointer).
+static void layer_param_range(aq_stream *st, aq_optimizer *o, int layer,
+                              int *from, int *to) {
+    aq_gpt *g = st->model;
+    // collect the layer's weight tensor pointers
+    layer_tensor_list tl;
+    layer_weight_list(g, layer, &tl);
+    int lo = o->n_params, hi = 0;
+    for (int p = 0; p < o->n_params; p++) {
+        for (int i = 0; i < tl.n; i++) {
+            if (o->params[p]->tensor == tl.tensors[i]) {
+                if (p < lo) lo = p;
+                if (p + 1 > hi) hi = p + 1;
+                break;
+            }
+        }
+    }
+    if (lo >= hi) { lo = 0; hi = 0; }
+    *from = lo;
+    *to = hi;
+}
+
+static int moments_spill(aq_stream *st, aq_optimizer *o, int layer) {
+    int from, to;
+    layer_param_range(st, o, layer, &from, &to);
+    if (from >= to) return 0;
+    if (o->kind == AQ_OPT_SGD) return 0;   // no moments
+    // one file per (m|v) with all params of the layer concatenated
+    for (int which = 0; which < 2; which++) {
+        char path[600];
+        int id = which ? mid_v(layer) : mid_m(layer);
+        snprintf(path, sizeof path, "%s/%06d.spill", st->spill.dir, id);
+        FILE *f = fopen(path, "wb");
+        if (!f) return -1;
+        for (int p = from; p < to; p++) {
+            int64_t n = aq_t_numel(o->params[p]->tensor);
+            float *buf = which ? o->state[p].v : o->state[p].m;
+            if (buf) fwrite(buf, 4, (size_t)n, f);
+        }
+        fclose(f);
+    }
+    // free the RAM
+    for (int p = from; p < to; p++) {
+        aq_free(o->state[p].m);
+        aq_free(o->state[p].v);
+        o->state[p].m = NULL;
+        o->state[p].v = NULL;
+    }
+    st->layers[layer].moments_loaded = 0;
+    st->spill.bytes_written += st->layers[layer].moments_bytes;
+    return 0;
+}
+
+static int moments_load(aq_stream *st, aq_optimizer *o, int layer) {
+    int from, to;
+    layer_param_range(st, o, layer, &from, &to);
+    if (from >= to) return 0;
+    if (o->kind == AQ_OPT_SGD) return 0;
+    for (int which = 0; which < 2; which++) {
+        char path[600];
+        int id = which ? mid_v(layer) : mid_m(layer);
+        snprintf(path, sizeof path, "%s/%06d.spill", st->spill.dir, id);
+        FILE *f = fopen(path, "rb");
+        if (!f) {
+            // first pass: moments start at zero
+            for (int p = from; p < to; p++) {
+                int64_t n = aq_t_numel(o->params[p]->tensor);
+                float **slot = which ? &o->state[p].v : &o->state[p].m;
+                if (!*slot) *slot = (float *)aq_alloc((size_t)n, 4);
+            }
+            continue;
+        }
+        for (int p = from; p < to; p++) {
+            int64_t n = aq_t_numel(o->params[p]->tensor);
+            float **slot = which ? &o->state[p].v : &o->state[p].m;
+            if (!*slot) *slot = (float *)aq_alloc((size_t)n, 4);
+            if (fread(*slot, 4, (size_t)n, f) != (size_t)n) {
+                fclose(f);
+                return -1;
+            }
+        }
+        fclose(f);
+    }
+    st->layers[layer].moments_loaded = 1;
+    st->spill.bytes_read += st->layers[layer].moments_bytes;
+    return 0;
+}
+
 double aq_stream_optimize(aq_stream *st, aq_optimizer *o) {
     if (st->mode == AQ_STREAM_RESIDENT) return aq_opt_step(o);
-    // STREAM: grads for all layers exist (spilled or in RAM). Optimizer
-    // state (m, v) is where the memory goes: stream it per layer.
-    // The optimizer walks params in module order; we map each param to its
-    // layer by pointer range using the model's block list.
-    //
-    // v0.1 implementation: ensure all grads loaded, all weights loaded,
-    // run aq_opt_step (moments already resident — ACTCHAIN spills those
-    // separately in a future revision), then deload weights again.
+    // Layer-at-a-time optimizer pass: for each layer, load weights + grads
+    // + moments, update just that layer's param range, spill moments +
+    // updated weights back, free the RAM. Peak memory stays at ~one layer's
+    // training state (the whole point of ACTCHAIN/STREAM).
+    aq_opt_begin_pass(o);
+    double worst_gnorm = 0;
+    int total_from = -1, total_to = -1;
     for (int i = 0; i < st->n_layers; i++) {
         if (!st->layers[i].weights_loaded) aq_stream_layer_load(st, i);
         if (!st->layers[i].grads_loaded) aq_stream_grads_load(st, i);
+        if (st->mode == AQ_STREAM_ACTCHAIN)
+            moments_load(st, o, i);
+        int from, to;
+        layer_param_range(st, o, i, &from, &to);
+        if (from < to) {
+            if (total_from < 0) total_from = from;
+            total_to = to;
+            double gn = aq_opt_step_subset(o, from, to);
+            if (gn > worst_gnorm) worst_gnorm = gn;
+        }
+        // spill back + deload (weights changed by the update)
+        if (st->mode == AQ_STREAM_ACTCHAIN) {
+            moments_spill(st, o, i);
+            aq_stream_layer_deload(st, i);
+        }
     }
-    double gnorm = aq_opt_step(o);
-    // leave loaded: the next forward will deload as it goes
-    return gnorm;
+    // non-layer params (embeddings, final norm) stay resident and are
+    // updated in one tail pass
+    if (total_from >= 0)
+        aq_opt_step_subset(o, 0, total_from);
+    {
+        int from, to;
+        layer_param_range(st, o, st->n_layers - 1, &from, &to);
+        if (to > 0 && to < o->n_params)
+            aq_opt_step_subset(o, to, o->n_params);
+    }
+    // ACTCHAIN: release layer grad RAM too — the next backward reloads and
+    // fully rewrites the spill files, so freeing is safe and keeps peak
+    // memory at one layer's worth of training state.
+    if (st->mode == AQ_STREAM_ACTCHAIN) {
+        for (int i = 0; i < st->n_layers; i++)
+            if (st->layers[i].grads_loaded) aq_stream_grads_spill(st, i);
+    }
+    return worst_gnorm;
 }
 
 void aq_stream_end_step(aq_stream *st) {
@@ -582,6 +708,20 @@ void aq_stream_stats(const aq_stream *st, char *buf, size_t len) {
              aq_fmt_bytes(st->spill.bytes_written),
              aq_fmt_bytes(st->spill.bytes_read),
              aq_fmt_bytes(st->peak_live_bytes));
+}
+
+int aq_stream_layer_load_pub(aq_stream *st, int layer) {
+    return aq_stream_layer_load(st, layer);
+}
+
+int aq_stream_load_all(aq_stream *st) {
+    int loaded = 0;
+    for (int i = 0; i < st->n_layers; i++)
+        if (!st->layers[i].weights_loaded) {
+            if (aq_stream_layer_load(st, i) != 0) return -1;
+            loaded++;
+        }
+    return loaded;
 }
 
 uint64_t aq_stream_check_budget(aq_stream *st) {

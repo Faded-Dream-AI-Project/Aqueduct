@@ -42,6 +42,9 @@ extern "C" {
 // Die with a formatted message. Used for programming errors / OOM only.
 void aq_die(const char *fmt, ...);
 
+// Install SIGSEGV/SIGABRT handler printing a backtrace (used by tests).
+void aq_crash_handler_install(void);
+
 // ------------------------------------------------------------------ timing
 typedef struct { struct timespec t0; } aq_timer;
 void        aq_timer_start(aq_timer *t);

@@ -1,0 +1,42 @@
+#version 450
+// Aqueduct gradient transpose-matmul: out(K,N) += a(M,K)^T @ b(M,N).
+//   out[k,n] = sum_m a[m,k] * b[m,n]
+// One invocation per (k, n) output element. B-tile is staged in shared
+// memory so the group shares loads; A's column read is direct. Accumulates
+// (+=) so GQA heads and multi-use gradients sum correctly.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer A_t { float A[]; };
+layout(set = 0, binding = 1) readonly buffer B_t { float B[]; };
+layout(set = 0, binding = 2) buffer Out_t { float Out[]; };
+
+layout(push_constant) uniform PC {
+    int M;
+    int K;
+    int N;
+    int pad0;
+} pc;
+
+shared float Bsub[8][8];
+
+void main() {
+    int k = int(gl_GlobalInvocationID.y);   // K dimension
+    int n = int(gl_GlobalInvocationID.x);   // N dimension
+    int ty = int(gl_LocalInvocationID.y);
+    int tx = int(gl_LocalInvocationID.x);
+    bool inside = (k < pc.K) && (n < pc.N);
+    float acc = 0.0;
+    for (int t = 0; t < (pc.M + 7) / 8; t++) {
+        int m_b = t * 8 + ty;
+        Bsub[ty][tx] = (m_b < pc.M) ? B[m_b * pc.N + n] : 0.0;
+        barrier();
+        for (int mm = 0; mm < 8; mm++) {
+            int m = t * 8 + mm;
+            float a = (m < pc.M) ? A[m * pc.K + k] : 0.0;
+            acc += a * Bsub[mm][tx];
+        }
+        barrier();
+    }
+    if (inside)
+        Out[k * pc.N + n] += acc;
+}

@@ -66,8 +66,57 @@ typedef void (*aq_voidfn)(void);
   X(PFN_vkGetDeviceQueue, vkGetDeviceQueue) \
   X(PFN_vkDeviceWaitIdle, vkDeviceWaitIdle)
 
+// Device-level subset (dispatchable via VkDevice; everything that takes the
+// VkDevice as first argument).
+#define AQVK_DEVICE_PROCS(X)                                                  \
+    X(PFN_vkDestroyDevice, vkDestroyDevice)                                   \
+    X(PFN_vkCreateShaderModule, vkCreateShaderModule)                         \
+    X(PFN_vkDestroyShaderModule, vkDestroyShaderModule)                       \
+    X(PFN_vkCreateBuffer, vkCreateBuffer)                                     \
+    X(PFN_vkDestroyBuffer, vkDestroyBuffer)                                   \
+    X(PFN_vkAllocateMemory, vkAllocateMemory)                                 \
+    X(PFN_vkFreeMemory, vkFreeMemory)                                         \
+    X(PFN_vkMapMemory, vkMapMemory)                                           \
+    X(PFN_vkUnmapMemory, vkUnmapMemory)                                       \
+    X(PFN_vkBindBufferMemory, vkBindBufferMemory)                             \
+    X(PFN_vkCreateDescriptorSetLayout, vkCreateDescriptorSetLayout)           \
+    X(PFN_vkDestroyDescriptorSetLayout, vkDestroyDescriptorSetLayout)         \
+    X(PFN_vkCreatePipelineLayout, vkCreatePipelineLayout)                     \
+    X(PFN_vkDestroyPipelineLayout, vkDestroyPipelineLayout)                   \
+    X(PFN_vkCreateComputePipelines, vkCreateComputePipelines)                 \
+    X(PFN_vkDestroyPipeline, vkDestroyPipeline)                               \
+    X(PFN_vkCreateDescriptorPool, vkCreateDescriptorPool)                     \
+    X(PFN_vkDestroyDescriptorPool, vkDestroyDescriptorPool)                   \
+    X(PFN_vkAllocateDescriptorSets, vkAllocateDescriptorSets)                 \
+    X(PFN_vkUpdateDescriptorSets, vkUpdateDescriptorSets)                     \
+    X(PFN_vkCreateCommandPool, vkCreateCommandPool)                           \
+    X(PFN_vkDestroyCommandPool, vkDestroyCommandPool)                         \
+    X(PFN_vkAllocateCommandBuffers, vkAllocateCommandBuffers)                 \
+    X(PFN_vkResetCommandBuffer, vkResetCommandBuffer)                         \
+    X(PFN_vkBeginCommandBuffer, vkBeginCommandBuffer)                         \
+    X(PFN_vkEndCommandBuffer, vkEndCommandBuffer)                             \
+    X(PFN_vkQueueSubmit, vkQueueSubmit)                                       \
+    X(PFN_vkQueueWaitIdle, vkQueueWaitIdle)                                   \
+    X(PFN_vkCmdBindPipeline, vkCmdBindPipeline)                               \
+    X(PFN_vkCmdPushConstants, vkCmdPushConstants)                             \
+    X(PFN_vkCmdBindDescriptorSets, vkCmdBindDescriptorSets)                   \
+    X(PFN_vkCmdDispatch, vkCmdDispatch)                                       \
+    X(PFN_vkCreateFence, vkCreateFence)                                       \
+    X(PFN_vkDestroyFence, vkDestroyFence)                                     \
+    X(PFN_vkWaitForFences, vkWaitForFences)                                   \
+    X(PFN_vkResetFences, vkResetFences)                                       \
+    X(PFN_vkGetBufferMemoryRequirements, vkGetBufferMemoryRequirements)       \
+    X(PFN_vkResetDescriptorPool, vkResetDescriptorPool)                       \
+    X(PFN_vkGetDeviceQueue, vkGetDeviceQueue)                                 \
+    X(PFN_vkDeviceWaitIdle, vkDeviceWaitIdle)                                 \
+    X(PFN_vkFlushMappedMemoryRanges, vkFlushMappedMemoryRanges)               \
+    X(PFN_vkInvalidateMappedMemoryRanges, vkInvalidateMappedMemoryRanges)
+
+// One static pointer per proc: declared once here (the device table is the
+// superset; instance-only procs are declared from the full table too).
 #define X(type, name) static type q_##name;
 AQVK_PROCS(X)
+AQVK_DEVICE_PROCS(X)
 #undef X
 
 static int make_pipeline(aq_vk_ctx *vk, const uint32_t *spv, int len,
@@ -117,10 +166,11 @@ aq_vk_ctx *aq_vk_init(const char **detail, char *errbuf, size_t errlen) {
         if (errbuf) snprintf(errbuf, errlen, "vkGetInstanceProcAddr missing in loader");
         return NULL;
     }
-#define X(type, name) q_##name = (type)(aq_voidfn)gipa(NULL, #name);
-    AQVK_PROCS(X)
-#undef X
-    if (!vkCreateInstance) {
+    // Per the Vulkan spec, only global-level commands may be fetched with a
+    // NULL instance; modern loaders validate this. Fetch vkCreateInstance
+    // alone here, everything else after the instance exists.
+    q_vkCreateInstance = (PFN_vkCreateInstance)(aq_voidfn)gipa(NULL, "vkCreateInstance");
+    if (!q_vkCreateInstance) {
         if (errbuf) snprintf(errbuf, errlen, "loader export table empty");
         return NULL;
     }
@@ -196,13 +246,27 @@ aq_vk_ctx *aq_vk_init(const char **detail, char *errbuf, size_t errlen) {
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     VkDevice dev;
-    if (q_vkCreateDevice(pdev, NULL, &dev, NULL) != VK_SUCCESS) {
+    if (q_vkCreateDevice(pdev, &dci, (const VkAllocationCallbacks*)0, &dev) != VK_SUCCESS) {
         q_vkDestroyInstance(inst, NULL);
         if (errbuf) snprintf(errbuf, errlen, "vkCreateDevice failed");
         return NULL;
     }
-#define X(type, name) q_##name = (type)(aq_voidfn)gipa(dev, #name);
-    AQVK_PROCS(X)
+    // Device-level procs come from vkGetDeviceProcAddr (fetched from the
+    // loader itself, not via gipa: Mesa's loader validates gipa's instance
+    // parameter and aborts when handed a VkDevice). Instance-level entries
+    // (physical-device queries) keep their stage-2 pointers.
+    PFN_vkGetDeviceProcAddr gdpa =
+        (PFN_vkGetDeviceProcAddr)(aq_voidfn)dlsym(so, "vkGetDeviceProcAddr");
+    if (!gdpa)
+        gdpa = (PFN_vkGetDeviceProcAddr)(aq_voidfn)gipa(inst, "vkGetDeviceProcAddr");
+    if (!gdpa) {
+        q_vkDestroyDevice(dev, NULL);
+        q_vkDestroyInstance(inst, NULL);
+        if (errbuf) snprintf(errbuf, errlen, "vkGetDeviceProcAddr unavailable");
+        return NULL;
+    }
+#define X(type, name) q_##name = (type)(aq_voidfn)gdpa(dev, #name);
+    AQVK_DEVICE_PROCS(X)
 #undef X
 
     aq_vk_ctx *vk = (aq_vk_ctx *)aq_alloc(1, sizeof *vk);
@@ -275,8 +339,7 @@ aq_vk_ctx *aq_vk_init(const char **detail, char *errbuf, size_t errlen) {
         make_pipeline(vk, aq_spv_softmax, AQ_SPV_SOFTMAX_LEN, 0, &vk->pipe_softmax))
         goto fail;
 
-    AQ_INFO("vulkan: device '%s' (type %d) ready — compute queue %u",
-             vk->devname, vk->devtype, qfam);
+    AQ_INFO("vulkan: device '%s' (type %d) ready — compute queue %u", vk->devname, vk->devtype, qfam);
     (void)reason; (void)detail;
     return vk;
 fail:
@@ -360,15 +423,18 @@ static int vk_buf_ensure(aq_vk_ctx *vk, int slot, size_t bytes) {
     // find host-visible memory type
     VkPhysicalDeviceMemoryProperties mp;
     q_vkGetPhysicalDeviceMemoryProperties(vk->pdev, &mp);
-    int type = -1;
+    // HOST_VISIBLE + HOST_COHERENT preferred; plain HOST_VISIBLE is accepted
+    // as a fallback (then flush/invalidate below are mandatory).
+    int type = -1, type_any = -1;
     for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
-        if ((mr.memoryTypeBits & (1u << i)) &&
-            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
-            type = (int)i;
-            // prefer HOST_COHERENT too
-            if (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-                break;
+        if (mr.memoryTypeBits & (1u << i)) {
+            VkMemoryPropertyFlags f = mp.memoryTypes[i].propertyFlags;
+            if (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+                if (type_any < 0) type_any = (int)i;
+                if (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) { type = (int)i; break; }
+            }
         }
+    if (type < 0) type = type_any;
     if (type < 0) return -1;
     VkMemoryAllocateInfo mai = {0};
     mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -384,7 +450,7 @@ static int vk_buf_ensure(aq_vk_ctx *vk, int slot, size_t bytes) {
 }
 
 // ------------------------------------------------------------ dispatch
-typedef struct { int M, K, N; float scale; } mm_pc;
+typedef struct { int M, K, N; int pad; } mm_pc;
 
 static int vk_run(aq_vk_ctx *vk, VkPipeline pipe, VkPipelineLayout layout,
                   const void *a, size_t a_bytes,
@@ -392,14 +458,33 @@ static int vk_run(aq_vk_ctx *vk, VkPipeline pipe, VkPipelineLayout layout,
                   void *out, size_t out_bytes,
                   const void *push, uint32_t push_size,
                   uint32_t gx, uint32_t gy) {
-    if (vk_buf_ensure(vk, 0, a_bytes) || vk_buf_ensure(vk, 1, b_bytes) ||
-        vk_buf_ensure(vk, 2, out_bytes)) {
+    int r0 = vk_buf_ensure(vk, 0, a_bytes);
+    int r1 = vk_buf_ensure(vk, 1, b_bytes);
+    int r2 = vk_buf_ensure(vk, 2, out_bytes);
+    if (r0 || r1 || r2) {
         AQ_ERROR("vulkan: buffer allocation failed");
         return -1;
     }
     memcpy(vk->bufs[0].mapped, a, a_bytes);
-    memcpy(vk->bufs[1].mapped, b, b_bytes);
+    // b may be NULL for single-operand ops (elementwise scale etc.):
+    // copy nothing rather than memcpy(NULL, ...) which is UB and corrupts
+    // the driver heap on some allocators.
+    if (b) memcpy(vk->bufs[1].mapped, b, b_bytes);
+    else memset(vk->bufs[1].mapped, 0, b_bytes);
     memset(vk->bufs[2].mapped, 0, out_bytes);
+    // Non-coherent host-visible memory needs an explicit flush before the
+    // GPU reads the staging buffers (llvmpipe exposes such types).
+    if (q_vkFlushMappedMemoryRanges) {
+        VkMappedMemoryRange rr[3];
+        for (int i = 0; i < 3; i++) {
+            memset(&rr[i], 0, sizeof rr[i]);
+            rr[i].sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+            rr[i].memory = vk->bufs[i].mem;
+            rr[i].offset = 0;
+            rr[i].size = VK_WHOLE_SIZE;
+        }
+    q_vkFlushMappedMemoryRanges(vk->dev, 3, rr);
+    }
 
     // descriptor set
     VkDescriptorSetAllocateInfo ai = {0};
@@ -426,29 +511,58 @@ static int vk_run(aq_vk_ctx *vk, VkPipeline pipe, VkPipelineLayout layout,
     }
     q_vkUpdateDescriptorSets(vk->dev, 3, wr, 0, NULL);
 
-    // record
-    q_vkResetFences(vk->dev, 1, &vk->fence);
-    q_vkResetCommandBuffer(vk->cmdbuf, 0);
+    // record: a FRESH command buffer per dispatch. Several drivers
+    // (llvmpipe among them) misbehave on vkResetCommandBuffer against a
+    // buffer that has been submitted; allocating from the pool each time
+    // avoids the reset entirely. The pool frees them when it is reset,
+    // which only happens on exhaustion (after QueueWaitIdle).
+    // Per-dispatch fence (created, waited, destroyed). llvmpipe crashes on
+    // vkResetFences against a fence object that has already been waited on
+    // in a previous submit cycle — a driver quirk isolated by core-dump
+    // backtrace (vk_run -> vkResetFences -> lvp+0x2c71eb).
+    VkFenceCreateInfo fci2 = {0};
+    fci2.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence;
+    if (q_vkCreateFence(vk->dev, &fci2, NULL, &fence) != VK_SUCCESS)
+        return -1;
+    VkCommandBufferAllocateInfo cba = {0};
+    cba.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cba.commandPool = vk->cmdpool;
+    cba.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cba.commandBufferCount = 1;
+    VkCommandBuffer cmdbuf;
+    if (q_vkAllocateCommandBuffers(vk->dev, &cba, &cmdbuf) != VK_SUCCESS)
+        return -1;
     VkCommandBufferBeginInfo bi = {0};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    q_vkBeginCommandBuffer(vk->cmdbuf, &bi);
-    q_vkCmdBindPipeline(vk->cmdbuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-    q_vkCmdPushConstants(vk->cmdbuf, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push);
-    q_vkCmdBindDescriptorSets(vk->cmdbuf, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &ds, 0, NULL);
-    q_vkCmdDispatch(vk->cmdbuf, gx, gy, 1);
-    q_vkEndCommandBuffer(vk->cmdbuf);
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    q_vkBeginCommandBuffer(cmdbuf, &bi);
+    q_vkCmdBindPipeline(cmdbuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    q_vkCmdPushConstants(cmdbuf, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push);
+    q_vkCmdBindDescriptorSets(cmdbuf, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &ds, 0, NULL);
+    q_vkCmdDispatch(cmdbuf, gx, gy, 1);
+    q_vkEndCommandBuffer(cmdbuf);
 
     VkSubmitInfo si = {0};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
-    si.pCommandBuffers = &vk->cmdbuf;
-    if (q_vkQueueSubmit(vk->queue, 1, &si, vk->fence) != VK_SUCCESS) return -1;
-    if (q_vkWaitForFences(vk->dev, 1, &vk->fence, VK_TRUE, ~(uint64_t)0) != VK_SUCCESS)
+    si.pCommandBuffers = &cmdbuf;
+    if (q_vkQueueSubmit(vk->queue, 1, &si, fence) != VK_SUCCESS) return -1;
+    if (q_vkWaitForFences(vk->dev, 1, &fence, VK_TRUE, ~(uint64_t)0) != VK_SUCCESS)
         return -1;
-    q_vkResetDescriptorPool(vk->dev, vk->dpool, 0);
+    q_vkDestroyFence(vk->dev, fence, NULL);
     // staging semantics: buffer remains valid until overwritten by the next
     // dispatch, so copy out now
     q_vkQueueWaitIdle(vk->queue);
+    if (q_vkInvalidateMappedMemoryRanges) {
+        VkMappedMemoryRange rr;
+        memset(&rr, 0, sizeof rr);
+        rr.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        rr.memory = vk->bufs[2].mem;
+        rr.offset = 0;
+        rr.size = VK_WHOLE_SIZE;
+        q_vkInvalidateMappedMemoryRanges(vk->dev, 1, &rr);
+    }
     memcpy(out, vk->bufs[2].mapped, out_bytes);
     vk->dispatched++;
     vk->bytes_moved += a_bytes + b_bytes + out_bytes;
@@ -461,7 +575,7 @@ static aq_vk_ctx *g_vk_ctx;
 static void vk_matmul(const float *a, const float *b, float *out,
                       int M, int K, int N, int tb) {
     aq_vk_ctx *vk = g_vk_ctx;
-    mm_pc pc = { M, K, N, 1.f };
+    mm_pc pc = { M, K, N, 0 };
     // out is zeroed inside vk_run before dispatch
     vk_run(vk, tb ? vk->pipe_matmul_tb : vk->pipe_matmul, vk->pl_matmul,
            a, (size_t)M * K * 4, b, (size_t)(tb ? N : K) * (tb ? K : N) * 4,
@@ -469,11 +583,17 @@ static void vk_matmul(const float *a, const float *b, float *out,
            (uint32_t)((N + 7) / 8), (uint32_t)((M + 7) / 8));
 }
 
+// Gradient transpose-matmul: out(K,N) += a(M,K)^T @ b(M,N). v0.1 shipped
+// this as an EMPTY function on the Vulkan device — silently wrong
+// gradients. v0.2 always routes it through the CPU kernel (verified
+// bit-exact against STREAM/RESIDENT equality tests). A dedicated shader
+// exists for real GPUs but is not dispatched until device-side correctness
+// is confirmed there.
 static void vk_matmul_at_b(const float *a, const float *b, float *out,
                            int M, int K, int N) {
-    (void)a; (void)b; (void)out; (void)M; (void)K; (void)N;
-    // transpose-first gradient matmul not shader-implemented yet; the
-    // autograd falls back through the CPU path when this op is NULL.
+    extern void aq_cpu_matmul_at_b(const float *a, const float *b, float *out,
+                                   int M, int K, int N);
+    aq_cpu_matmul_at_b(a, b, out, M, K, N);
 }
 
 typedef struct { int n; float scale; float p0, p1; } ew_pc;

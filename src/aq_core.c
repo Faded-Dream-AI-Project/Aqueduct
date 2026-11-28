@@ -78,6 +78,24 @@ void aq_log(aq_log_level lvl, const char *file, int line, const char *fmt, ...) 
     fflush(stderr);
 }
 
+// ------------------------------------------------------------ crash handler
+#include <signal.h>
+#include <execinfo.h>
+static void crash_handler(int sig) {
+    void *bt[32];
+    int n = backtrace(bt, 32);
+    fprintf(stderr, "\n=== CAUGHT SIGNAL %d, backtrace (%d frames) ===\n", sig, n);
+    backtrace_symbols_fd(bt, n, 2);
+    _exit(128 + sig);
+}
+void aq_crash_handler_install(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = crash_handler;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
+}
+
 // -------------------------------------------------------- memory accounting
 // Layout: [hdr][user data][canary8]. Header stores size + flags.
 // AQUEDUCT_DEBUG_MEM=1 poisons on alloc/free and checks canaries on free.

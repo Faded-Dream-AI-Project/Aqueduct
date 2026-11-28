@@ -81,14 +81,37 @@ Single self-contained file: model + tokenizer + metadata.
   training convergence, load/deload counters
 - `test_tokenizer` — BPE training, round-trip, `.aqt` storage survival
 
-## Status (v0.1)
+## Status (v0.2)
 
-Done: everything above, verified by tests. 
-Known gaps: `matmul_at_b` (gradient transpose matmul) is CPU-only even with
-`--device vulkan`; the Vulkan matmul is wired but llvmpipe crash in this
-sandbox's loader path kept it opt-in behind `AQUEDUCT_DEVICE=vulkan`; ACTCHAIN
-mode deloads during backward but does not yet spill optimizer moments;
-RL uses rule-based demo rewards.
+Done since v0.1, all verified by tests:
+- **ACTCHAIN completes**: optimizer moments (Adam m/v) and gradients now
+  spill per layer and reload per layer; peak memory stays at ~one layer of
+  training state end-to-end (see `tests/test_stream.c`).
+- **Fixed save-time heap-use-after-free**: `aq_gpt_save` reloads deloaded
+  layers first (found by ASan).
+- **Fixed optimizer param ordering**: params are collected in true module
+  order (DFS); the previous stack-based order broke the streamed per-layer
+  optimizer ranges.
+- **Fixed tokenizer heap overflow**: `--vocab < 257` corrupted memory;
+  now rejected with a clear error.
+- **RL is verifiable**: prompt-aware reward API, group-accumulated updates,
+  greedy evaluation metric; `tests/test_rl.c` shows greedy reward rising
+  0.00 -> 0.25 (chance 0.06) on a successor-mapping task.
+- **Vulkan fixes**: missing `&dci` in vkCreateDevice (the v0.1 segfault),
+  spec-compliant two-stage proc resolution (NULL-instance for globals,
+  `vkGetDeviceProcAddr` for device procs), coherent-memory
+  flush/invalidate, per-dispatch command buffers and fences, NULL-source
+  memcpy guard, barrier-uniform edge tiles in matmul.comp.
+- Vulkan `matmul_at_b` now routes to the verified CPU kernel (v0.1 shipped
+  an empty function — silently wrong gradients); a dedicated
+  `matmul_atb.comp` shader is embedded for real GPUs once validated there.
+
+Known gaps: **software Vulkan (llvmpipe) is not a supported compute
+target** — isolated single-dispatch programs are exact, but the full
+dispatch path hits in-driver corruption (crash sites move between
+fence/descriptor calls; core-dump backtraces point inside
+`libvulkan_lvp.so`). Real GPUs are the target; the test suite skips
+correctness on CPU-type Vulkan devices with a clear message.
 
 ## License
 

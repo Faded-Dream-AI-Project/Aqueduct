@@ -169,6 +169,9 @@ typedef struct {
     // each layer's attention node during forward (see aq_stream.c)
     void (*layer_tag_cb)(void *user, int seq);
     void *layer_tag_user;
+    // layer-streaming engine owning this model (NULL = resident). Set by
+    // aq_stream_new; used by aq_gpt_save to reload deloaded layers first.
+    struct aq_stream *stream_engine;
     // scratch buffers reused across steps (sized to batch*seq*dim)
     // managed by aq_gpt_ensure_scratch
     void *scratch;
@@ -235,6 +238,13 @@ aq_optimizer *aq_opt_new(aq_opt_kind kind, double lr, aq_module *root);
 void  aq_opt_free(aq_optimizer *o);
 // One update step over all trainable params. Returns grad global norm.
 double aq_opt_step(aq_optimizer *o);
+
+// Update step over params[from, to) only (used by the layer-streaming
+// engine to step one layer at a time and spill its moments between
+// layers). The LR schedule advances once per full pass — call
+// aq_opt_begin_pass() before the first subset step of a pass.
+void   aq_opt_begin_pass(aq_optimizer *o);
+double aq_opt_step_subset(aq_optimizer *o, int from, int to);
 void  aq_opt_set_sched(aq_optimizer *o, int sched, int64_t warmup, int64_t total);
 double aq_opt_lr_now(const aq_optimizer *o);
 // Apply/undo a checkpoint of optimizer state? v0.1: restart optimizer on load.

@@ -81,8 +81,12 @@ static aq_device *pick_device(const char *name) {
     aq_device *list[4];
     int n = aq_device_enumerate(list, 4);
     if (!name) return list[0];
-    for (int i = 0; i < n; i++)
-        if (strstr(list[i]->name, name)) return list[i];
+    for (int i = 0; i < n; i++) {
+        // "vulkan" matches by kind; anything else matches by name substring
+        if ((!strcmp(name, "vulkan") && list[i]->kind == AQ_DEVICE_VULKAN) ||
+            (strcmp(name, "vulkan") && strstr(list[i]->name, name)))
+            return list[i];
+    }
     fprintf(stderr, "device '%s' not found (have %d)\n", name, n);
     return list[0];
 }
@@ -90,6 +94,7 @@ static aq_device *pick_device(const char *name) {
 static int cmd_train(opts_t *o) {
     if (!o->corpus || !o->out) { usage(); return 2; }
     char err[256];
+    if (o->vocab < 300) o->vocab = 300;   // 256 bytes + eot + merges
     aq_tokenizer *tok = aq_tok_train(o->corpus, o->vocab, AQ_TOK_SPECIAL_EOT, err, sizeof err);
     if (!tok) { fprintf(stderr, "%s\n", err); return 1; }
     aq_device *dev = pick_device(o->device);
@@ -268,10 +273,27 @@ static int cmd_finetune(opts_t *o) {
 }
 
 // RL demo reward: prefers completions containing "good"
-static float demo_reward(void *user, const int *tokens, int n) {
-    aq_tokenizer *tok = (aq_tokenizer *)user;
-    (void)tokens; (void)n; (void)tok;
-    return 0.f;
+// Echo reward: the completion should repeat the prompt's tokens in order.
+// reward = (# completion tokens that match the prompt position) / n, plus a
+// small bonus for exact full echo. Deterministic and verifiable — RL runs
+// report it going up as the policy learns to copy.
+static float echo_reward(void *user, const int *prompt, int prompt_len,
+                         const int *completion, int n) {
+    (void)user;
+    if (n <= 0) return 0.f;
+    // dense signal so tiny policies get gradient early:
+    //  - 0.5 weight: positional echo (completion[i] == prompt[i])
+    //  - 0.5 weight: any-token overlap (completion token in prompt set)
+    int pos_hits = 0, any_hits = 0;
+    for (int i = 0; i < n; i++) {
+        if (i < prompt_len && completion[i] == prompt[i]) pos_hits++;
+        for (int j = 0; j < prompt_len; j++)
+            if (completion[i] == prompt[j]) { any_hits++; break; }
+    }
+    float r = 0.5f * (float)pos_hits / (float)n
+            + 0.5f * (float)any_hits / (float)n;
+    if (n >= prompt_len && pos_hits == prompt_len) r += 1.0f;  // full echo bonus
+    return r;
 }
 
 static int cmd_rl(opts_t *o) {
@@ -282,20 +304,39 @@ static int cmd_rl(opts_t *o) {
     aq_tokenizer *tok = aq_tok_load(&f);
     aq_gpt *g = aq_gpt_load(&f, aq_device_cpu(), errb, sizeof errb);
     if (!g) { fprintf(stderr, "%s\n", errb); return 1; }
-    // reward: length bonus (demo policy gradient task)
-    // (rule-based, deterministic)
-    typedef struct { aq_tokenizer *tok; } rctx_t;
-    rctx_t rc_ = { tok };
+    // Echo task: the policy must learn to copy the prompt into its
+    // completion. Rule-based, verifiable reward: expect the reported mean
+    // reward to RISE over training steps (see tests + README).
+    // Prompts are sequences of NUMERIC TOKENS: encode "40".."79" through
+    // the model's own BPE so the ids match what pretraining taught it to
+    // copy. (Raw arbitrary ids never appear in training text; the policy
+    // cannot echo them and rewards stay at noise.)
+    int prompts[16];
+    int lens[4] = { 4, 4, 4, 4 };
+    aq_rng prng; aq_rng_seed(&prng, 11);
+    if (tok) {
+        for (int p = 0; p < 4; p++)
+            for (int i = 0; i < 4; i++) {
+                char num[8];
+                snprintf(num, sizeof num, "%d", 40 + (int)aq_rng_below(&prng, 40));
+                int ids[8];
+                int n = aq_tok_encode(tok, num, ids, 8);
+                prompts[p * 4 + i] = n >= 1 ? ids[0] : 40;
+            }
+    } else {
+        for (int p = 0; p < 4; p++)
+            for (int i = 0; i < 4; i++)
+                prompts[p * 4 + i] = 40 + (int)aq_rng_below(&prng, 40);
+    }
     aq_rl_cfg rlc = {0};
-    rlc.group = 4; rlc.max_new_tokens = 16; rlc.temperature = 1.0f;
+    rlc.group = 8; rlc.max_new_tokens = 8; rlc.temperature = 1.0f;
     aq_train_cfg tc = {0};
     tc.steps = o->steps; tc.batch = 1; tc.seq_len = 32;
-    tc.grad_accum = 1; tc.lr = o->lr; tc.warmup = 0; tc.cosine = 0;
-    tc.log_every = 1; tc.ckpt_every = 0; tc.budget = o->budget; tc.seed = 3;
-    int prompts[8] = { 100, 101, 102, 103, 104, 105, 106, 107 };
-    int lens[1] = { 4 };
+    tc.grad_accum = 1; tc.lr = o->lr > 0 ? o->lr : 1e-3; tc.warmup = 0; tc.cosine = 0;
+    tc.log_every = AQ_MAX(1, o->steps / 10); tc.ckpt_every = 0;
+    tc.budget = o->budget; tc.seed = 3;
     aq_rng rng; aq_rng_seed(&rng, 3);
-    double r = aq_rl_train(g, prompts, lens, 1, demo_reward, &rc_, &rng, &rlc, &tc);
+    double r = aq_rl_train(g, prompts, lens, 4, echo_reward, NULL, &rng, &rlc, &tc);
     printf("rl mean reward: %.3f\n", r);
     aq_gpt_save_with_tok(g, o->out ? o->out : o->model, tok);
     aq_tok_free(tok); aq_gpt_free(g); aqt_close(&f);

@@ -151,6 +151,11 @@ int aq_stream_grads_load(aq_stream *st, int layer);
 // Stats string for logs ("loads=12 deloads=12 moved=1.2GiB").
 void aq_stream_stats(const aq_stream *st, char *buf, size_t len);
 
+// Ensure every streamable layer's weights are resident (loads any that are
+// deloaded). Called by aq_gpt_save so saving never requires the caller to
+// know the streaming state.
+int aq_stream_load_all(aq_stream *st);
+
 // Budget watchdog: call at layer boundaries. Returns current live bytes.
 uint64_t aq_stream_check_budget(aq_stream *st);
 
